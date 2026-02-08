@@ -61,6 +61,14 @@ pub fn handle_shortcut_event(
         return;
     }
 
+    // Toggle settings: fire on press only, ignore PTT mode
+    if binding_id == "toggle_settings" {
+        if is_pressed {
+            action.start(app, binding_id, hotkey_string);
+        }
+        return;
+    }
+
     // Remaining bindings (e.g. "test") use simple start/stop on press/release.
     if is_pressed {
         action.start(app, binding_id, hotkey_string);
