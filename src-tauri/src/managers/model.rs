@@ -1170,9 +1170,10 @@ impl ModelManager {
             .app_handle
             .emit("model-download-progress", &initial_progress);
 
-        // Throttle progress events to max 10/sec (100ms intervals)
+        // Throttle progress events to max 4/sec (250ms intervals)
         let mut last_emit = Instant::now();
-        let throttle_duration = Duration::from_millis(100);
+        let throttle_duration = Duration::from_millis(250);
+        let mut last_pct: u32 = u32::MAX;
 
         // Download with progress
         while let Some(chunk) = stream.next().await {
@@ -1198,13 +1199,17 @@ impl ModelManager {
 
             // Emit progress event (throttled to avoid UI freeze)
             if last_emit.elapsed() >= throttle_duration {
-                let progress = DownloadProgress {
-                    model_id: model_id.to_string(),
-                    downloaded,
-                    total: total_size,
-                    percentage,
-                };
-                let _ = self.app_handle.emit("model-download-progress", &progress);
+                let pct = percentage as u32;
+                if pct != last_pct {
+                    let progress = DownloadProgress {
+                        model_id: model_id.to_string(),
+                        downloaded,
+                        total: total_size,
+                        percentage,
+                    };
+                    let _ = self.app_handle.emit("model-download-progress", &progress);
+                    last_pct = pct;
+                }
                 last_emit = Instant::now();
             }
         }

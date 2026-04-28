@@ -2,6 +2,8 @@ use super::{VadFrame, VoiceActivityDetector};
 use anyhow::Result;
 use std::collections::VecDeque;
 
+const MAX_FRAME_BUFFER: usize = 200;
+
 pub struct SmoothedVad {
     inner_vad: Box<dyn VoiceActivityDetector>,
     prefill_frames: usize,
@@ -42,6 +44,9 @@ impl VoiceActivityDetector for SmoothedVad {
         // 1. Buffer every incoming frame for possible pre-roll
         self.frame_buffer.push_back(frame.to_vec());
         while self.frame_buffer.len() > self.prefill_frames + 1 {
+            self.frame_buffer.pop_front();
+        }
+        while self.frame_buffer.len() > MAX_FRAME_BUFFER {
             self.frame_buffer.pop_front();
         }
 
