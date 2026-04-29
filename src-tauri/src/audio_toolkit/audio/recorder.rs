@@ -22,6 +22,15 @@ use crate::audio_toolkit::{
 enum Cmd {
     Start,
     Stop(mpsc::Sender<Vec<f32>>),
+    /// Non-blocking snapshot of `processed_samples[offset..]`, used by the
+    /// streaming-transcription loop. Returns only NEW samples since the
+    /// caller's last finalized offset — bounds memory churn for long
+    /// recordings (without this, every peek clones the full multi-minute
+    /// buffer). Recording continues.
+    Peek {
+        offset: usize,
+        reply: mpsc::Sender<Vec<f32>>,
+    },
     Shutdown,
 }
 
@@ -208,6 +217,20 @@ impl AudioRecorder {
             tx.send(Cmd::Stop(resp_tx))?;
         }
         Ok(resp_rx.recv()?) // wait for the samples
+    }
+
+    /// Snapshot of `processed_samples[offset..]` without stopping the recording.
+    /// Caller passes the offset of the last finalized chunk so we only clone
+    /// new audio. Bounds memory pressure for multi-minute recordings.
+    pub fn peek(&self, offset: usize) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        let (resp_tx, resp_rx) = mpsc::channel();
+        if let Some(tx) = &self.cmd_tx {
+            tx.send(Cmd::Peek {
+                offset,
+                reply: resp_tx,
+            })?;
+        }
+        Ok(resp_rx.recv()?)
     }
 
     pub fn close(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -430,7 +453,16 @@ fn run_consumer(
             return;
         }
 
-        if let Some(vad_arc) = vad {
+        let prev_len = out_buf.len();
+        // DIAGNOSTIC: bypass VAD if HANDY_BYPASS_VAD=1 — used to confirm whether
+        // the empty-buffer issue is VAD-driven (Silero rejecting low-amplitude
+        // mic input) vs upstream of VAD (no audio frames arriving at all).
+        let bypass_vad = std::env::var("HANDY_BYPASS_VAD")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if bypass_vad {
+            out_buf.extend_from_slice(samples);
+        } else if let Some(vad_arc) = vad {
             let mut det = vad_arc.lock().unwrap();
             match det.push_frame(samples).unwrap_or(VadFrame::Speech(samples)) {
                 VadFrame::Speech(buf) => out_buf.extend_from_slice(buf),
@@ -438,6 +470,14 @@ fn run_consumer(
             }
         } else {
             out_buf.extend_from_slice(samples);
+        }
+        // Log the first append of a recording cycle so we can see when audio
+        // actually starts flowing into the buffer (vs being VAD-rejected).
+        if prev_len == 0 && !out_buf.is_empty() {
+            log::info!(
+                "recorder: first audio frame appended ({} samples)",
+                out_buf.len()
+            );
         }
     }
 
@@ -471,6 +511,7 @@ fn run_consumer(
                     stop_flag.store(false, Ordering::Relaxed);
                     processed_samples.clear();
                     recording = true;
+                    log::info!("recorder: Cmd::Start processed, recording=true");
                     visualizer.reset();
                     if let Some(v) = &vad {
                         v.lock().unwrap().reset();
@@ -508,6 +549,16 @@ fn run_consumer(
                     // Resume the audio callback so the consumer loop can continue
                     // receiving chunks (important for always-on microphone mode).
                     stop_flag.store(false, Ordering::Relaxed);
+                }
+                Cmd::Peek { offset, reply } => {
+                    // Slice from offset; clone only the delta. Recording
+                    // continues; processed_samples is unchanged.
+                    let slice = if offset < processed_samples.len() {
+                        processed_samples[offset..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = reply.send(slice);
                 }
                 Cmd::Shutdown => {
                     stop_flag.store(true, Ordering::Relaxed);

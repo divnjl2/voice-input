@@ -438,6 +438,24 @@ impl TranscriptionManager {
     }
 
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
+        let result = self.transcribe_inner(audio);
+        if result.as_ref().map_or(true, |s| s.is_empty()) {
+            self.maybe_unload_immediately("empty audio");
+        } else {
+            self.maybe_unload_immediately("transcription");
+        }
+        result
+    }
+
+    /// Transcribe a partial audio snapshot WITHOUT unloading the model.
+    /// Used by the streaming-transcription loop, which calls this every
+    /// ~800ms during recording. Skipping the unload keeps the model warm
+    /// across the entire recording session.
+    pub fn transcribe_partial(&self, audio: Vec<f32>) -> Result<String> {
+        self.transcribe_inner(audio)
+    }
+
+    fn transcribe_inner(&self, audio: Vec<f32>) -> Result<String> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
             return Err(anyhow::anyhow!(
@@ -454,7 +472,6 @@ impl TranscriptionManager {
 
         if audio.is_empty() {
             debug!("Empty audio vector");
-            self.maybe_unload_immediately("empty audio");
             return Ok(String::new());
         }
 
@@ -726,8 +743,6 @@ impl TranscriptionManager {
         } else {
             info!("Transcription result: {}", final_result);
         }
-
-        self.maybe_unload_immediately("transcription");
 
         Ok(final_result)
     }
