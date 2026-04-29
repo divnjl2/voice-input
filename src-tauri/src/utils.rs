@@ -17,6 +17,11 @@ pub use crate::tray::*;
 pub fn cancel_current_operation(app: &AppHandle) {
     info!("Initiating operation cancellation...");
 
+    // Stop the streaming-transcription loop FIRST so it doesn't keep poking
+    // the recorder and the model after we've cancelled. Without this the
+    // loop would spin until the next start() resets the flag.
+    crate::actions::stop_active_streaming();
+
     // Unregister the cancel shortcut asynchronously
     shortcut::unregister_cancel_shortcut(app);
 
@@ -39,6 +44,33 @@ pub fn cancel_current_operation(app: &AppHandle) {
     }
 
     info!("Operation cancellation completed - returned to idle state");
+}
+
+/// Returns the title of the foreground window, when discoverable. Used as a
+/// telemetry breadcrumb on the paste path so the log distinguishes
+/// "paste returned Ok" from "paste hit the right window".
+///
+/// Best-effort: returns None on unsupported platforms, on access failure, or
+/// when no foreground window is set.
+pub fn foreground_window_title() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }
 
 /// Check if using the Wayland display server protocol

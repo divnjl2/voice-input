@@ -10,6 +10,7 @@ mod helpers;
 mod input;
 mod llm_client;
 mod managers;
+mod metrics;
 mod overlay;
 pub mod portable;
 mod settings;
@@ -205,6 +206,20 @@ fn initialize_core_logic(app_handle: &AppHandle) {
         .show_menu_on_left_click(true)
         .icon_as_template(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
+            "show_hide" => {
+                if let Some(main_window) = app.get_webview_window("main") {
+                    if main_window.is_visible().unwrap_or(false) {
+                        let _ = main_window.hide();
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = app
+                                .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                        }
+                    } else {
+                        show_main_window(app);
+                    }
+                }
+            }
             "settings" => {
                 show_main_window(app);
             }
@@ -426,6 +441,7 @@ pub fn run(cli_args: CliArgs) {
             commands::history::update_history_limit,
             commands::history::update_recording_retention_period,
             helpers::clamshell::is_laptop,
+            metrics::get_metrics_snapshot,
         ])
         .events(collect_events![managers::history::HistoryUpdatePayload,]);
 

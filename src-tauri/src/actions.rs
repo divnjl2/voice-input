@@ -11,15 +11,57 @@ use crate::tray::{change_tray_icon, TrayIconState};
 use crate::utils::{
     self, show_processing_overlay, show_recording_overlay, show_transcribing_overlay,
 };
+use crate::metrics::{record_paste, record_transcribe, PasteOutcome};
 use crate::TranscriptionCoordinator;
 use ferrous_opencc::{config::BuiltinConfig, OpenCC};
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
+
+/// Monotonic correlation id for one transcribe lifecycle (start→paste).
+/// Carried in every log line + emitted event so a session can be traced end-to-end.
+static TRANSCRIBE_TID: AtomicU64 = AtomicU64::new(1);
+fn next_tid() -> u64 {
+    TRANSCRIBE_TID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Global handle the cancel path uses to stop any running streaming loop
+/// without needing a reference to the specific `TranscribeAction` Arc.
+/// Set by `start()` of whichever variant is active; cleared by `stop()` /
+/// cancel. The `bool` is the streaming-loop's run flag.
+static ACTIVE_STREAMING_FLAG: once_cell::sync::Lazy<
+    std::sync::Mutex<Option<Arc<AtomicBool>>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+
+/// Public entry point used by `utils::cancel_current_operation` to stop the
+/// streaming-transcription loop without keeping a reference to the action.
+pub fn stop_active_streaming() {
+    if let Ok(slot) = ACTIVE_STREAMING_FLAG.lock() {
+        if let Some(flag) = slot.as_ref() {
+            flag.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+struct TranscriptionErrorEvent {
+    tid: u64,
+    detail: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct PasteStageEvent {
+    tid: u64,
+    stage: &'static str,
+    foreground_window: Option<String>,
+    text_len: usize,
+    duration_ms: u128,
+}
 
 #[derive(Clone, serde::Serialize)]
 struct RecordingErrorEvent {
@@ -47,7 +89,19 @@ pub trait ShortcutAction: Send + Sync {
 // Transcribe Action
 struct TranscribeAction {
     post_process: bool,
+    /// Whether the streaming-transcription loop is currently running.
+    /// Used by stop() to signal the loop to exit, and by start() to
+    /// guard against concurrent loop spawns.
+    streaming_active: Arc<AtomicBool>,
+    /// Handle to the streaming-loop thread; stop() joins it before final paste.
+    streaming_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+    /// Last text the streaming loop displayed in the overlay; stop() reads
+    /// this to skip a redundant full transcription when no post-processing
+    /// is needed.
+    streaming_final_text: Arc<std::sync::Mutex<Option<String>>>,
 }
+
+const WHISPER_SAMPLE_RATE: usize = 16000;
 
 /// Field name for structured output JSON schema
 const TRANSCRIPTION_FIELD: &str = "transcription";
@@ -386,6 +440,148 @@ pub(crate) async fn process_transcription_output(
     }
 }
 
+/// Background thread that periodically peeks the in-flight recording, runs a
+/// partial transcribe, and emits `streaming-text` so the overlay shows the
+/// transcription as the user speaks.
+///
+/// Runs while `streaming_active` is true; exits when `stop()` clears the flag.
+/// Stores the last displayed text into `final_text_out` so the synchronous
+/// stop() path can decide whether to skip a redundant full re-transcribe.
+fn streaming_transcription_loop(
+    streaming_active: Arc<AtomicBool>,
+    final_text_out: Arc<std::sync::Mutex<Option<String>>>,
+    app: AppHandle,
+) {
+    let rm = app.state::<Arc<AudioRecordingManager>>();
+    let tm = app.state::<Arc<TranscriptionManager>>();
+
+    // Wait briefly for model + audio to accumulate (~400ms) before first peek.
+    // Short enough that even 2-3s recordings get at least one streaming update,
+    // long enough to avoid peeking before the model is ready.
+    info!("Streaming loop: starting (warmup 400ms)");
+    for _ in 0..8 {
+        if !streaming_active.load(Ordering::Relaxed) {
+            info!("Streaming loop: cancelled during warmup");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // ── Chunked streaming state ──
+    // Audio is processed in bounded chunks to keep transcription fast on long
+    // recordings. When a chunk exceeds MAX_CHUNK_SAMPLES and the partial text
+    // stabilizes, we "finalize" it: save the text and advance the offset so
+    // only new audio is transcribed on subsequent iterations.
+    const MAX_CHUNK_SECS: usize = 15;
+    const MAX_CHUNK_SAMPLES: usize = WHISPER_SAMPLE_RATE * MAX_CHUNK_SECS;
+    const FORCE_FINALIZE_SECS: usize = 20;
+    const FORCE_FINALIZE_SAMPLES: usize = WHISPER_SAMPLE_RATE * FORCE_FINALIZE_SECS;
+    const STABILIZE_ITERS: usize = 2;
+
+    let mut finalized_text = String::new();
+    let mut finalized_offset: usize = 0;
+    let mut prev_partial = String::new();
+    let mut stable_count: usize = 0;
+    let mut prev_displayed = String::new();
+
+    let mut iter: u64 = 0;
+    while streaming_active.load(Ordering::Relaxed) {
+        iter += 1;
+        // Bounded peek: recorder returns only samples since `finalized_offset`,
+        // so memory churn stays low during 5-minute recordings.
+        let chunk = match rm.peek_samples(finalized_offset) {
+            Some(c) => c,
+            None => {
+                if iter <= 3 {
+                    info!("Streaming iter {}: peek_samples=None (recording not ready?)", iter);
+                }
+                Vec::new()
+            }
+        };
+        // The chunk_len now means "samples since last finalize" directly.
+        let chunk_len = chunk.len();
+
+        if iter <= 5 || iter % 10 == 0 {
+            info!(
+                "Streaming iter {}: chunk={}s offset={} buf_total={}s",
+                iter,
+                chunk_len as f64 / WHISPER_SAMPLE_RATE as f64,
+                finalized_offset,
+                (finalized_offset + chunk_len) as f64 / WHISPER_SAMPLE_RATE as f64
+            );
+        }
+
+            // Need at least 0.5s of new audio to attempt partial transcription.
+            if chunk_len > WHISPER_SAMPLE_RATE / 2 {
+                info!(
+                    "Streaming: chunk {:.1}s, calling transcribe_partial",
+                    chunk_len as f64 / WHISPER_SAMPLE_RATE as f64,
+                );
+
+                match tm.transcribe_partial(chunk) {
+                    Ok(partial) => {
+                        let full_text = match (finalized_text.is_empty(), partial.is_empty()) {
+                            (true, _) => partial.clone(),
+                            (_, true) => finalized_text.clone(),
+                            _ => format!("{} {}", finalized_text, partial),
+                        };
+
+                        // Track text stability for chunk finalization
+                        if !partial.is_empty() && partial == prev_partial {
+                            stable_count += 1;
+                        } else {
+                            stable_count = 0;
+                        }
+
+                        let should_finalize = (chunk_len >= MAX_CHUNK_SAMPLES
+                            && stable_count >= STABILIZE_ITERS)
+                            || chunk_len >= FORCE_FINALIZE_SAMPLES;
+                        if should_finalize {
+                            info!(
+                                "Streaming: finalizing chunk at offset {} ({:.1}s total)",
+                                finalized_offset + chunk_len,
+                                (finalized_offset + chunk_len) as f64
+                                    / WHISPER_SAMPLE_RATE as f64,
+                            );
+                            finalized_text = full_text.clone();
+                            finalized_offset += chunk_len;
+                            prev_partial.clear();
+                            stable_count = 0;
+                        } else {
+                            prev_partial = partial;
+                        }
+
+                        if full_text != prev_displayed {
+                            crate::overlay::emit_streaming_text(&app, &full_text);
+                            prev_displayed = full_text;
+                        }
+                    }
+                    Err(e) => {
+                        debug!("Streaming partial transcribe failed: {}", e);
+                    }
+                }
+            }
+
+        // Sleep ~500ms between peeks, but check the flag every 50ms for fast exit.
+        for _ in 0..10 {
+            if !streaming_active.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    if !prev_displayed.is_empty() {
+        info!(
+            "Streaming: final streamed text {} chars",
+            prev_displayed.chars().count()
+        );
+        if let Ok(mut slot) = final_text_out.lock() {
+            *slot = Some(prev_displayed);
+        }
+    }
+}
+
 impl ShortcutAction for TranscribeAction {
     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
         let start_time = Instant::now();
@@ -403,6 +599,24 @@ impl ShortcutAction for TranscribeAction {
                 debug!("VAD pre-load failed: {}", e);
             }
         });
+
+        // Spawn the streaming-transcription loop. Resets per-cycle state so a
+        // re-trigger after a previous "done" overlay starts clean.
+        *self.streaming_final_text.lock().unwrap() = None;
+        if !self.streaming_active.swap(true, Ordering::Relaxed) {
+            let streaming_flag = self.streaming_active.clone();
+            // Publish the flag globally so cancel_current_operation can stop
+            // us without holding a reference to this TranscribeAction.
+            if let Ok(mut slot) = ACTIVE_STREAMING_FLAG.lock() {
+                *slot = Some(streaming_flag.clone());
+            }
+            let final_text_out = self.streaming_final_text.clone();
+            let app_clone = app.clone();
+            let handle = std::thread::spawn(move || {
+                streaming_transcription_loop(streaming_flag, final_text_out, app_clone);
+            });
+            *self.streaming_handle.lock().unwrap() = Some(handle);
+        }
 
         let binding_id = binding_id.to_string();
         change_tray_icon(app, TrayIconState::Recording);
@@ -494,7 +708,14 @@ impl ShortcutAction for TranscribeAction {
         shortcut::unregister_cancel_shortcut(app);
 
         let stop_time = Instant::now();
-        debug!("TranscribeAction::stop called for binding: {}", binding_id);
+        let tid = next_tid();
+        info!("[tid={}] TranscribeAction::stop binding={}", tid, binding_id);
+
+        // Signal the streaming loop to exit. Joining happens inside the async
+        // task so we don't block the caller (the shortcut handler).
+        self.streaming_active.store(false, Ordering::Relaxed);
+        let streaming_handle = self.streaming_handle.clone();
+        let streaming_final_text = self.streaming_final_text.clone();
 
         let ah = app.clone();
         let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
@@ -516,8 +737,27 @@ impl ShortcutAction for TranscribeAction {
         tauri::async_runtime::spawn(async move {
             let _guard = FinishGuard(ah.clone());
             debug!(
-                "Starting async transcription task for binding: {}",
-                binding_id
+                "[tid={}] Starting async transcription task for binding: {}",
+                tid, binding_id
+            );
+
+            // Wait for the streaming loop to wind down so it stops poking the
+            // recorder before we tear it down. Run on a blocking thread so we
+            // don't park the async runtime worker on a JoinHandle.
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                if let Some(handle) = streaming_handle.lock().unwrap().take() {
+                    let _ = handle.join();
+                }
+            })
+            .await;
+            // Take the text the streaming loop already produced. If post-
+            // processing is off and we got streamed text, we skip the
+            // expensive full re-transcribe entirely.
+            let streamed_text = streaming_final_text.lock().unwrap().take();
+            debug!(
+                "[tid={}] streamed_text = {:?} chars",
+                tid,
+                streamed_text.as_ref().map(|s| s.chars().count())
             );
 
             let stop_recording_time = Instant::now();
@@ -573,11 +813,14 @@ impl ShortcutAction for TranscribeAction {
 
                     match transcription_result {
                         Ok(transcription) => {
-                            debug!(
-                                "Transcription completed in {:?}: '{}'",
-                                transcription_time.elapsed(),
-                                transcription
+                            let transcribe_dur = transcription_time.elapsed();
+                            info!(
+                                "[tid={}] Transcription ok in {:?} chars={}",
+                                tid,
+                                transcribe_dur,
+                                transcription.chars().count()
                             );
+                            record_transcribe(transcribe_dur, true);
 
                             if post_process {
                                 show_processing_overlay(&ah);
@@ -599,36 +842,119 @@ impl ShortcutAction for TranscribeAction {
                                 }
                             }
 
-                            if processed.final_text.is_empty() {
+                            // If post-processing returned empty but the streaming
+                            // loop already showed text, surface the streamed text
+                            // in the sticky done overlay so the user can still
+                            // copy what they spoke (no auto-paste in that case).
+                            let final_text_or_streamed = if processed.final_text.is_empty() {
+                                streamed_text.clone().unwrap_or_default()
+                            } else {
+                                processed.final_text.clone()
+                            };
+
+                            if final_text_or_streamed.is_empty() {
+                                info!(
+                                    "[tid={}] final_text empty after post-process; nothing to show",
+                                    tid
+                                );
                                 utils::hide_recording_overlay(&ah);
+                                change_tray_icon(&ah, TrayIconState::Idle);
+                            } else if processed.final_text.is_empty() {
+                                info!(
+                                    "[tid={}] post-process empty; showing streamed text in sticky done",
+                                    tid
+                                );
+                                crate::overlay::emit_overlay_done(&ah, &final_text_or_streamed);
                                 change_tray_icon(&ah, TrayIconState::Idle);
                             } else {
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();
                                 let final_text = processed.final_text;
+                                let text_len = final_text.chars().count();
+                                let fg_window = utils::foreground_window_title();
+                                // Cloned for the overlay-done emit after paste,
+                                // since `final_text` moves into the closure.
+                                let done_text = final_text.clone();
+                                // Window title can contain PII (URLs, doc names) so it goes
+                                // to debug-level + Tauri event only, never the default-visible
+                                // info console.
+                                info!("[tid={}] paste begin chars={}", tid, text_len);
+                                debug!(
+                                    "[tid={}] paste fg_window={:?}",
+                                    tid, fg_window
+                                );
+                                let _ = ah.emit(
+                                    "paste-stage",
+                                    PasteStageEvent {
+                                        tid,
+                                        stage: "begin",
+                                        foreground_window: fg_window.clone(),
+                                        text_len,
+                                        duration_ms: 0,
+                                    },
+                                );
                                 ah.run_on_main_thread(move || {
                                     match utils::paste(final_text, ah_clone.clone()) {
-                                        Ok(()) => debug!(
-                                            "Text pasted successfully in {:?}",
-                                            paste_time.elapsed()
-                                        ),
+                                        Ok(()) => {
+                                            let dur = paste_time.elapsed();
+                                            info!("[tid={}] paste ok in {:?}", tid, dur);
+                                            debug!(
+                                                "[tid={}] paste ok fg_window={:?}",
+                                                tid, fg_window
+                                            );
+                                            record_paste(dur, PasteOutcome::Ok);
+                                            let _ = ah_clone.emit(
+                                                "paste-stage",
+                                                PasteStageEvent {
+                                                    tid,
+                                                    stage: "ok",
+                                                    foreground_window: fg_window,
+                                                    text_len,
+                                                    duration_ms: dur.as_millis(),
+                                                },
+                                            );
+                                        }
                                         Err(e) => {
-                                            error!("Failed to paste transcription: {}", e);
+                                            error!(
+                                                "[tid={}] paste failed: {}",
+                                                tid, e
+                                            );
+                                            record_paste(
+                                                paste_time.elapsed(),
+                                                PasteOutcome::Error,
+                                            );
                                             let _ = ah_clone.emit("paste-error", ());
                                         }
                                     }
-                                    utils::hide_recording_overlay(&ah_clone);
+                                    // Sticky overlay: transition to "done" state with
+                                    // copy/close buttons. Stays visible until user
+                                    // closes it OR re-presses the hotkey to start a
+                                    // new cycle.
+                                    crate::overlay::emit_overlay_done(&ah_clone, &done_text);
                                     change_tray_icon(&ah_clone, TrayIconState::Idle);
                                 })
                                 .unwrap_or_else(|e| {
-                                    error!("Failed to run paste on main thread: {:?}", e);
+                                    error!(
+                                        "[tid={}] paste main_thread dispatch failed: {:?}",
+                                        tid, e
+                                    );
+                                    record_paste(paste_time.elapsed(), PasteOutcome::Error);
+                                    let _ = ah.emit("paste-error", ());
                                     utils::hide_recording_overlay(&ah);
                                     change_tray_icon(&ah, TrayIconState::Idle);
                                 });
                             }
                         }
                         Err(err) => {
-                            debug!("Global Shortcut Transcription error: {}", err);
+                            error!("[tid={}] Transcription failed: {}", tid, err);
+                            record_transcribe(transcription_time.elapsed(), false);
+                            let _ = ah.emit(
+                                "transcription-error",
+                                TranscriptionErrorEvent {
+                                    tid,
+                                    detail: err.to_string(),
+                                },
+                            );
                             // Save entry with empty text so user can retry
                             if wav_saved {
                                 if let Err(save_err) = hm.save_entry(
@@ -657,6 +983,34 @@ impl ShortcutAction for TranscribeAction {
             "TranscribeAction::stop completed in {:?}",
             stop_time.elapsed()
         );
+    }
+}
+
+// Toggle Settings Window Action
+struct ToggleSettingsAction;
+
+impl ShortcutAction for ToggleSettingsAction {
+    fn start(&self, app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
+        if let Some(main_window) = app.get_webview_window("main") {
+            if main_window.is_visible().unwrap_or(false) {
+                let _ = main_window.hide();
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
+            } else {
+                let _ = main_window.show();
+                let _ = main_window.set_focus();
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+                }
+            }
+        }
+    }
+
+    fn stop(&self, _app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
+        // Nothing to do on stop for toggle settings
     }
 }
 
@@ -703,11 +1057,23 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
         "transcribe".to_string(),
         Arc::new(TranscribeAction {
             post_process: false,
+            streaming_active: Arc::new(AtomicBool::new(false)),
+            streaming_handle: Arc::new(std::sync::Mutex::new(None)),
+            streaming_final_text: Arc::new(std::sync::Mutex::new(None)),
         }) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "transcribe_with_post_process".to_string(),
-        Arc::new(TranscribeAction { post_process: true }) as Arc<dyn ShortcutAction>,
+        Arc::new(TranscribeAction {
+            post_process: true,
+            streaming_active: Arc::new(AtomicBool::new(false)),
+            streaming_handle: Arc::new(std::sync::Mutex::new(None)),
+            streaming_final_text: Arc::new(std::sync::Mutex::new(None)),
+        }) as Arc<dyn ShortcutAction>,
+    );
+    map.insert(
+        "toggle_settings".to_string(),
+        Arc::new(ToggleSettingsAction) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "cancel".to_string(),
