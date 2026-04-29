@@ -17,6 +17,11 @@ pub use crate::tray::*;
 pub fn cancel_current_operation(app: &AppHandle) {
     info!("Initiating operation cancellation...");
 
+    // Stop the streaming-transcription loop FIRST so it doesn't keep poking
+    // the recorder and the model after we've cancelled. Without this the
+    // loop would spin until the next start() resets the flag.
+    crate::actions::stop_active_streaming();
+
     // Unregister the cancel shortcut asynchronously
     shortcut::unregister_cancel_shortcut(app);
 

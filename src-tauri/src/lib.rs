@@ -475,11 +475,11 @@ pub fn run(cli_args: CliArgs) {
                     Target::new(if let Some(data_dir) = portable::data_dir() {
                         TargetKind::Folder {
                             path: data_dir.join("logs"),
-                            file_name: Some("voice-input".into()),
+                            file_name: Some("handy".into()),
                         }
                     } else {
                         TargetKind::LogDir {
-                            file_name: Some("voice-input".into()),
+                            file_name: Some("handy".into()),
                         }
                     })
                     .filter(|metadata| {

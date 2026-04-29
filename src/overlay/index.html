@@ -12,11 +12,21 @@
         overflow: hidden;
         width: 100%;
         height: 100%;
+        /* Transparent margin around the visible pill must let clicks fall
+           through to the application underneath (architect pitfall #5). */
+        pointer-events: none;
       }
       #root {
         width: 100%;
         height: 100%;
         overflow: hidden;
+        /* Pin the visible pill to the bottom-center of the envelope so the
+           pill always sits at the same screen position regardless of
+           recording state. CSS owns layout; the OS window never resizes. */
+        display: flex;
+        align-items: flex-end;
+        justify-content: center;
+        pointer-events: none;
       }
     </style>
   </head>

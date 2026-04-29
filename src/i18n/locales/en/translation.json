@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "Permissions Required",
-      "description": "Voice Input needs a couple of permissions to work properly.",
+      "description": "Handy needs a couple of permissions to work properly.",
       "microphone": {
         "title": "Microphone Access",
         "description": "Required to hear your voice for transcription."
@@ -159,7 +159,7 @@
     "general": {
       "title": "General",
       "shortcut": {
-        "title": "Voice Input Shortcuts",
+        "title": "Handy Shortcuts",
         "description": "Configure keyboard shortcuts to trigger speech-to-text recording",
         "loading": "Loading shortcuts...",
         "none": "No shortcuts configured",
@@ -281,7 +281,7 @@
       },
       "autostart": {
         "label": "Launch on Startup",
-        "description": "Automatically start Voice Input when you log in to your computer."
+        "description": "Automatically start Handy when you log in to your computer."
       },
       "showTrayIcon": {
         "label": "Show Tray Icon",
@@ -460,7 +460,7 @@
       },
       "updateChecks": {
         "label": "Check for Updates",
-        "description": "Automatically check for new versions of Voice Input"
+        "description": "Automatically check for new versions of Handy"
       },
       "soundTheme": {
         "label": "Sound Theme",
@@ -528,11 +528,11 @@
       "title": "About",
       "version": {
         "title": "Version",
-        "description": "Current version of Voice Input"
+        "description": "Current version of Handy"
       },
       "appDataDirectory": {
         "title": "App Data Directory",
-        "description": "Location where Voice Input stores its data"
+        "description": "Location where Handy stores its data"
       },
       "sourceCode": {
         "title": "Source Code",
@@ -541,7 +541,7 @@
       },
       "supportDevelopment": {
         "title": "Support Development",
-        "description": "Help us continue building Voice Input",
+        "description": "Help us continue building Handy",
         "button": "Donate"
       },
       "acknowledgments": {
@@ -549,7 +549,7 @@
         "whisper": {
           "title": "Whisper.cpp",
           "description": "High-performance inference of OpenAI's Whisper automatic speech recognition model",
-          "details": "Voice Input uses Whisper.cpp for fast, local speech-to-text processing. Thanks to the amazing work by Georgi Gerganov and contributors."
+          "details": "Handy uses Whisper.cpp for fast, local speech-to-text processing. Thanks to the amazing work by Georgi Gerganov and contributors."
         }
       }
     }
@@ -595,7 +595,7 @@
   },
   "accessibility": {
     "permissionsRequired": "Accessibility Permissions Required",
-    "permissionsDescription": "Voice Input needs accessibility permissions to type transcribed text.",
+    "permissionsDescription": "Handy needs accessibility permissions to type transcribed text.",
     "openSettings": "Open System Settings",
     "dismiss": "Dismiss"
   },
@@ -622,7 +622,7 @@
   },
   "appLanguage": {
     "title": "Application Language",
-    "description": "Change the language of the Voice Input interface"
+    "description": "Change the language of the Handy interface"
   },
   "overlay": {
     "transcribing": "Transcribing...",

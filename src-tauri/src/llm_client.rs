@@ -71,9 +71,9 @@ fn build_headers(provider: &PostProcessProvider, api_key: &str) -> Result<Header
     );
     headers.insert(
         USER_AGENT,
-        HeaderValue::from_static("VoiceInput/1.0 (+https://github.com/divnjl2/voice-input)"),
+        HeaderValue::from_static("Handy/1.0 (+https://github.com/divnjl2/voice-input)"),
     );
-    headers.insert("X-Title", HeaderValue::from_static("Voice Input"));
+    headers.insert("X-Title", HeaderValue::from_static("Handy"));
 
     // Provider-specific auth headers
     if !api_key.is_empty() {

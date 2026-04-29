@@ -399,14 +399,24 @@ impl AudioRecordingManager {
             }
 
             if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
-                if rec.start().is_ok() {
-                    *self.is_recording.lock().unwrap() = true;
-                    *state = RecordingState::Recording {
-                        binding_id: binding_id.to_string(),
-                    };
-                    debug!("Recording started for binding {binding_id}");
-                    return Ok(());
+                match rec.start() {
+                    Ok(()) => {
+                        *self.is_recording.lock().unwrap() = true;
+                        *state = RecordingState::Recording {
+                            binding_id: binding_id.to_string(),
+                        };
+                        info!(
+                            "try_start_recording: Cmd::Start sent for binding {}",
+                            binding_id
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        error!("rec.start() failed: {}", e);
+                    }
                 }
+            } else {
+                error!("try_start_recording: recorder is None");
             }
             Err("Recorder not available".to_string())
         } else {
@@ -487,6 +497,23 @@ impl AudioRecordingManager {
             *self.state.lock().unwrap(),
             RecordingState::Recording { .. }
         )
+    }
+
+    /// Snapshot of `processed_samples[offset..]` without stopping the recording.
+    /// Caller passes the offset of the last finalized chunk so the recorder
+    /// returns only the delta — bounds memory churn during multi-minute
+    /// recordings. Returns None when not recording.
+    pub fn peek_samples(&self, offset: usize) -> Option<Vec<f32>> {
+        if !self.is_recording() {
+            return None;
+        }
+        match self.recorder.lock().unwrap().as_ref()?.peek(offset) {
+            Ok(samples) => Some(samples),
+            Err(e) => {
+                error!("recorder.peek() failed: {e}");
+                None
+            }
+        }
     }
 
     /// Cancel any ongoing recording without returning audio samples
