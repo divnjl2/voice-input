@@ -440,6 +440,16 @@
     },
     "debug": {
       "title": "Debug",
+      "metrics": {
+        "groupTitle": "Pipeline Metrics",
+        "title": "Live counters",
+        "description": "Rolling success rate and latency for transcription and paste. Refreshes every 2 seconds; window holds the last 256 measurements.",
+        "loading": "Loading metrics…",
+        "transcribeSuccessRate": "Transcribe success",
+        "pasteSuccessRate": "Paste success",
+        "transcribeP50": "Transcribe p50",
+        "pasteP50": "Paste p50"
+      },
       "logDirectory": {
         "title": "Log Directory",
         "description": "Location where log files are stored"
@@ -604,7 +614,11 @@
     "modelLoadFailed": "Failed to load model: {{model}}",
     "modelLoadFailedUnknown": "unknown model",
     "pasteFailedTitle": "Failed to Paste Text",
-    "pasteFailed": "Text could not be pasted into the active application."
+    "pasteFailed": "Text could not be pasted into the active application.",
+    "pipelineBusyTitle": "Already transcribing",
+    "pipelineBusy": "Wait for the current transcription to finish before pressing the hotkey again.",
+    "transcriptionFailedTitle": "Transcription failed",
+    "transcriptionFailed": "Could not transcribe the recording: {{error}}"
   },
   "appLanguage": {
     "title": "Application Language",

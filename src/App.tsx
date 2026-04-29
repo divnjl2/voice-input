@@ -137,6 +137,38 @@ function App() {
     };
   }, [t]);
 
+  // Listen for second-press during processing — surface as info toast so
+  // users learn why the hotkey appeared dead instead of guessing.
+  useEffect(() => {
+    const unlisten = listen("pipeline-busy", () => {
+      // Stable id collapses repeated mashes into one toast (Sonner replaces).
+      toast.info(t("errors.pipelineBusyTitle"), {
+        id: "pipeline-busy",
+        description: t("errors.pipelineBusy"),
+      });
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, [t]);
+
+  // Listen for transcription engine failures (model error, decode error etc.).
+  useEffect(() => {
+    const unlisten = listen<{ tid: number; detail: string }>(
+      "transcription-error",
+      (event) => {
+        toast.error(t("errors.transcriptionFailedTitle"), {
+          description: t("errors.transcriptionFailed", {
+            error: event.payload.detail,
+          }),
+        });
+      },
+    );
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, [t]);
+
   // Listen for model loading failures and show a toast
   useEffect(() => {
     const unlisten = listen<ModelStateEvent>("model-state-changed", (event) => {

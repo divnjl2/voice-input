@@ -10,6 +10,7 @@ mod helpers;
 mod input;
 mod llm_client;
 mod managers;
+mod metrics;
 mod overlay;
 pub mod portable;
 mod settings;
@@ -440,6 +441,7 @@ pub fn run(cli_args: CliArgs) {
             commands::history::update_history_limit,
             commands::history::update_recording_retention_period,
             helpers::clamshell::is_laptop,
+            metrics::get_metrics_snapshot,
         ])
         .events(collect_events![managers::history::HistoryUpdatePayload,]);
 

@@ -11,15 +11,39 @@ use crate::tray::{change_tray_icon, TrayIconState};
 use crate::utils::{
     self, show_processing_overlay, show_recording_overlay, show_transcribing_overlay,
 };
+use crate::metrics::{record_paste, record_transcribe, PasteOutcome};
 use crate::TranscriptionCoordinator;
 use ferrous_opencc::{config::BuiltinConfig, OpenCC};
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
+
+/// Monotonic correlation id for one transcribe lifecycle (start→paste).
+/// Carried in every log line + emitted event so a session can be traced end-to-end.
+static TRANSCRIBE_TID: AtomicU64 = AtomicU64::new(1);
+fn next_tid() -> u64 {
+    TRANSCRIBE_TID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, serde::Serialize)]
+struct TranscriptionErrorEvent {
+    tid: u64,
+    detail: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct PasteStageEvent {
+    tid: u64,
+    stage: &'static str,
+    foreground_window: Option<String>,
+    text_len: usize,
+    duration_ms: u128,
+}
 
 #[derive(Clone, serde::Serialize)]
 struct RecordingErrorEvent {
@@ -494,7 +518,8 @@ impl ShortcutAction for TranscribeAction {
         shortcut::unregister_cancel_shortcut(app);
 
         let stop_time = Instant::now();
-        debug!("TranscribeAction::stop called for binding: {}", binding_id);
+        let tid = next_tid();
+        info!("[tid={}] TranscribeAction::stop binding={}", tid, binding_id);
 
         let ah = app.clone();
         let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
@@ -516,8 +541,8 @@ impl ShortcutAction for TranscribeAction {
         tauri::async_runtime::spawn(async move {
             let _guard = FinishGuard(ah.clone());
             debug!(
-                "Starting async transcription task for binding: {}",
-                binding_id
+                "[tid={}] Starting async transcription task for binding: {}",
+                tid, binding_id
             );
 
             let stop_recording_time = Instant::now();
@@ -573,11 +598,14 @@ impl ShortcutAction for TranscribeAction {
 
                     match transcription_result {
                         Ok(transcription) => {
-                            debug!(
-                                "Transcription completed in {:?}: '{}'",
-                                transcription_time.elapsed(),
-                                transcription
+                            let transcribe_dur = transcription_time.elapsed();
+                            info!(
+                                "[tid={}] Transcription ok in {:?} chars={}",
+                                tid,
+                                transcribe_dur,
+                                transcription.chars().count()
                             );
+                            record_transcribe(transcribe_dur, true);
 
                             if post_process {
                                 show_processing_overlay(&ah);
@@ -600,20 +628,66 @@ impl ShortcutAction for TranscribeAction {
                             }
 
                             if processed.final_text.is_empty() {
+                                info!(
+                                    "[tid={}] final_text empty after post-process; not pasting",
+                                    tid
+                                );
                                 utils::hide_recording_overlay(&ah);
                                 change_tray_icon(&ah, TrayIconState::Idle);
                             } else {
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();
                                 let final_text = processed.final_text;
+                                let text_len = final_text.chars().count();
+                                let fg_window = utils::foreground_window_title();
+                                // Window title can contain PII (URLs, doc names) so it goes
+                                // to debug-level + Tauri event only, never the default-visible
+                                // info console.
+                                info!("[tid={}] paste begin chars={}", tid, text_len);
+                                debug!(
+                                    "[tid={}] paste fg_window={:?}",
+                                    tid, fg_window
+                                );
+                                let _ = ah.emit(
+                                    "paste-stage",
+                                    PasteStageEvent {
+                                        tid,
+                                        stage: "begin",
+                                        foreground_window: fg_window.clone(),
+                                        text_len,
+                                        duration_ms: 0,
+                                    },
+                                );
                                 ah.run_on_main_thread(move || {
                                     match utils::paste(final_text, ah_clone.clone()) {
-                                        Ok(()) => debug!(
-                                            "Text pasted successfully in {:?}",
-                                            paste_time.elapsed()
-                                        ),
+                                        Ok(()) => {
+                                            let dur = paste_time.elapsed();
+                                            info!("[tid={}] paste ok in {:?}", tid, dur);
+                                            debug!(
+                                                "[tid={}] paste ok fg_window={:?}",
+                                                tid, fg_window
+                                            );
+                                            record_paste(dur, PasteOutcome::Ok);
+                                            let _ = ah_clone.emit(
+                                                "paste-stage",
+                                                PasteStageEvent {
+                                                    tid,
+                                                    stage: "ok",
+                                                    foreground_window: fg_window,
+                                                    text_len,
+                                                    duration_ms: dur.as_millis(),
+                                                },
+                                            );
+                                        }
                                         Err(e) => {
-                                            error!("Failed to paste transcription: {}", e);
+                                            error!(
+                                                "[tid={}] paste failed: {}",
+                                                tid, e
+                                            );
+                                            record_paste(
+                                                paste_time.elapsed(),
+                                                PasteOutcome::Error,
+                                            );
                                             let _ = ah_clone.emit("paste-error", ());
                                         }
                                     }
@@ -621,14 +695,27 @@ impl ShortcutAction for TranscribeAction {
                                     change_tray_icon(&ah_clone, TrayIconState::Idle);
                                 })
                                 .unwrap_or_else(|e| {
-                                    error!("Failed to run paste on main thread: {:?}", e);
+                                    error!(
+                                        "[tid={}] paste main_thread dispatch failed: {:?}",
+                                        tid, e
+                                    );
+                                    record_paste(paste_time.elapsed(), PasteOutcome::Error);
+                                    let _ = ah.emit("paste-error", ());
                                     utils::hide_recording_overlay(&ah);
                                     change_tray_icon(&ah, TrayIconState::Idle);
                                 });
                             }
                         }
                         Err(err) => {
-                            debug!("Global Shortcut Transcription error: {}", err);
+                            error!("[tid={}] Transcription failed: {}", tid, err);
+                            record_transcribe(transcription_time.elapsed(), false);
+                            let _ = ah.emit(
+                                "transcription-error",
+                                TranscriptionErrorEvent {
+                                    tid,
+                                    detail: err.to_string(),
+                                },
+                            );
                             // Save entry with empty text so user can retry
                             if wav_saved {
                                 if let Err(save_err) = hm.save_entry(

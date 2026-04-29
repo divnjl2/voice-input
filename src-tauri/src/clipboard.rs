@@ -626,6 +626,7 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
                 #[cfg(target_os = "linux")]
                 settings.typing_tool,
             )?;
+            info!("paste branch=Direct returned Ok ({} chars)", text.len());
         }
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
             paste_via_clipboard(
@@ -634,7 +635,12 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
                 &app_handle,
                 &paste_method,
                 paste_delay_ms,
-            )?
+            )?;
+            info!(
+                "paste branch={:?} returned Ok ({} chars)",
+                paste_method,
+                text.len()
+            );
         }
         PasteMethod::ExternalScript => {
             let script_path = settings
@@ -643,6 +649,10 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
                 .filter(|p| !p.is_empty())
                 .ok_or("External script path is not configured")?;
             paste_via_external_script(&text, script_path)?;
+            info!(
+                "paste branch=ExternalScript returned Ok ({} chars)",
+                text.len()
+            );
         }
     }
 

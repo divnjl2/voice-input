@@ -1,11 +1,16 @@
 use crate::actions::ACTION_MAP;
 use crate::managers::audio::AudioRecordingManager;
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+#[derive(Clone, serde::Serialize)]
+struct PipelineBusyEvent {
+    binding_id: String,
+}
 
 const DEBOUNCE: Duration = Duration::from_millis(30);
 
@@ -86,7 +91,16 @@ impl TranscriptionCoordinator {
                                         stop(&app, &mut stage, &binding_id, &hotkey_string);
                                     }
                                     _ => {
-                                        debug!("Ignoring press for '{binding_id}': pipeline busy")
+                                        info!(
+                                            "Pipeline busy, ignoring press for '{}'",
+                                            binding_id
+                                        );
+                                        let _ = app.emit(
+                                            "pipeline-busy",
+                                            PipelineBusyEvent {
+                                                binding_id: binding_id.clone(),
+                                            },
+                                        );
                                     }
                                 }
                             }
