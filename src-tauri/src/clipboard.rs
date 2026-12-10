@@ -584,6 +584,27 @@ fn send_return_key(enigo: &mut Enigo, key_type: AutoSubmitKey) -> Result<(), Str
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn enable_draft_shortcut(
+    app: &AppHandle,
+    target: crate::draft_submit::Target,
+    binding: &str,
+) -> Result<(), String> {
+    let shortcut = crate::draft_submit::parse_binding(binding)?;
+    let app = app.clone();
+    crate::draft_submit::arm(target, shortcut, move || {
+        let state = app.state::<EnigoState>();
+        let Ok(mut input) = state.0.lock() else {
+            return;
+        };
+        if crate::draft_submit::target() == Some(target) {
+            if let Err(e) = send_return_key(&mut input, AutoSubmitKey::Enter) {
+                log::error!("Failed to send dictated draft: {}", e);
+            }
+        }
+    })
+}
+
 fn should_send_auto_submit(auto_submit: bool, paste_method: PasteMethod) -> bool {
     auto_submit && paste_method != PasteMethod::None
 }
@@ -613,6 +634,9 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         .0
         .lock()
         .map_err(|e| format!("Failed to lock Enigo: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    let target = crate::draft_submit::target();
 
     // Perform the paste operation
     match paste_method {
@@ -659,6 +683,24 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
     if should_send_auto_submit(settings.auto_submit, paste_method) {
         std::thread::sleep(Duration::from_millis(50));
         send_return_key(&mut enigo, settings.auto_submit_key)?;
+    }
+
+    #[cfg(target_os = "windows")]
+    if !settings.auto_submit
+        && !text.trim().is_empty()
+        && matches!(
+            paste_method,
+            PasteMethod::Direct
+                | PasteMethod::CtrlV
+                | PasteMethod::CtrlShiftV
+                | PasteMethod::ShiftInsert
+        )
+    {
+        if let (Some(target), Some(binding)) = (target, settings.bindings.get("submit_draft")) {
+            if let Err(e) = enable_draft_shortcut(&app_handle, target, &binding.current_binding) {
+                log::warn!("Failed to enable draft shortcut: {}", e);
+            }
+        }
     }
 
     // After pasting, optionally copy to clipboard based on settings

@@ -166,6 +166,10 @@
         "notFound": "Shortcut not found",
         "pressKeys": "Press keys...",
         "bindings": {
+          "submit_draft": {
+            "name": "Send after dictation",
+            "description": "After dictating, press this shortcut to send Enter in the same window. You can edit the text first."
+          },
           "transcribe": {
             "name": "Transcribe Shortcut",
             "description": "The keyboard shortcut to record and transcribe your voice."

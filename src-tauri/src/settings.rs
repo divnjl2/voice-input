@@ -772,6 +772,17 @@ pub fn get_default_settings() -> AppSettings {
             current_binding: default_toggle_settings_shortcut.to_string(),
         },
     );
+    #[cfg(target_os = "windows")]
+    bindings.insert(
+        "submit_draft".into(),
+        ShortcutBinding {
+            id: "submit_draft".into(),
+            name: "Send dictated text".into(),
+            description: "Press after dictation to send the draft.".into(),
+            default_binding: "escape".into(),
+            current_binding: "escape".into(),
+        },
+    );
     bindings.insert(
         "cancel".to_string(),
         ShortcutBinding {

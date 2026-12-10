@@ -5,6 +5,8 @@ mod audio_feedback;
 pub mod audio_toolkit;
 pub mod cli;
 mod clipboard;
+#[cfg(target_os = "windows")]
+mod draft_submit;
 mod commands;
 mod helpers;
 mod input;
@@ -339,6 +341,7 @@ pub fn run(cli_args: CliArgs) {
 
     let specta_builder = Builder::<tauri::Wry>::new()
         .commands(collect_commands![
+            overlay::set_overlay_bounds,
             shortcut::change_binding,
             shortcut::reset_binding,
             shortcut::change_ptt_setting,

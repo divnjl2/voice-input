@@ -144,9 +144,22 @@ pub fn change_binding(
         }
     };
 
+    #[cfg(target_os = "windows")]
+    if id == "submit_draft" {
+        let shortcut = crate::draft_submit::parse_binding(&binding)?;
+        for (other_id, other) in &settings.bindings {
+            if other_id != &id
+                && other_id != "cancel"
+                && other.current_binding.parse::<::handy_keys::Hotkey>().ok() == Some(shortcut)
+            {
+                return Err("Shortcut already used by another action".into());
+            }
+        }
+        crate::draft_submit::cancel();
+    }
     // If this is the cancel binding, just update the settings and return
     // It's managed dynamically, so we don't register/unregister here
-    if id == "cancel" {
+    if id == "cancel" || id == "submit_draft" {
         if let Some(mut b) = settings.bindings.get(&id).cloned() {
             b.current_binding = binding;
             settings.bindings.insert(id.clone(), b.clone());
@@ -213,6 +226,9 @@ pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, Stri
 #[tauri::command]
 #[specta::specta]
 pub fn suspend_binding(app: AppHandle, id: String) -> Result<(), String> {
+    if id == "submit_draft" {
+        return Ok(());
+    }
     if let Some(b) = settings::get_bindings(&app).get(&id).cloned() {
         if let Err(e) = unregister_shortcut(&app, b) {
             error!("suspend_binding error for id '{}': {}", id, e);
@@ -226,6 +242,9 @@ pub fn suspend_binding(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 #[specta::specta]
 pub fn resume_binding(app: AppHandle, id: String) -> Result<(), String> {
+    if id == "submit_draft" {
+        return Ok(());
+    }
     if let Some(b) = settings::get_bindings(&app).get(&id).cloned() {
         if let Err(e) = register_shortcut(&app, b) {
             error!("resume_binding error for id '{}': {}", id, e);
@@ -361,7 +380,7 @@ fn unregister_all_shortcuts(app: &AppHandle, implementation: KeyboardImplementat
 
     for (id, binding) in bindings {
         // Skip cancel shortcut as it's dynamically registered
-        if id == "cancel" {
+        if id == "cancel" || id == "submit_draft" {
             continue;
         }
 
@@ -390,7 +409,7 @@ fn register_all_shortcuts_for_implementation(
 
     for (id, default_binding) in &default_bindings {
         // Skip cancel shortcut as it's dynamically registered
-        if id == "cancel" {
+        if id == "cancel" || id == "submit_draft" {
             continue;
         }
 

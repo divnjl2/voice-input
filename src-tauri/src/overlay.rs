@@ -6,6 +6,71 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 static LAST_EMIT_MICROS: AtomicU64 = AtomicU64::new(0);
 
+/// Clip the native window as well as its web content: CSS pointer-events does
+/// not let mouse input through to other Windows applications.
+#[cfg(target_os = "windows")]
+fn set_mouse_region(
+    window: &tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    unsafe {
+        let region = CreateRoundRectRgn(
+            (x * scale).floor() as i32,
+            (y * scale).floor() as i32,
+            ((x + width) * scale).ceil() as i32 + 1,
+            ((y + height) * scale).ceil() as i32 + 1,
+            (36.0 * scale).round() as i32,
+            (36.0 * scale).round() as i32,
+        );
+        if region.0.is_null() {
+            return Err("Failed to create overlay mouse region".into());
+        }
+        if SetWindowRgn(hwnd, Some(region), true) == 0 {
+            // Windows takes ownership only after a successful SetWindowRgn.
+            let _ = DeleteObject(region.into());
+            return Err("Failed to set overlay mouse region".into());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_overlay_bounds(
+    window: tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if window.label() != "recording_overlay" {
+        return Err("Invalid overlay bounds".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if ![x, y, width, height].iter().all(|value| value.is_finite())
+            || x < 0.0
+            || y < 0.0
+            || width <= 0.0
+            || height <= 0.0
+            || x + width > STREAMING_OVERLAY_ENVELOPE_WIDTH + 1.0
+            || y + height > STREAMING_OVERLAY_ENVELOPE_HEIGHT + 1.0
+        {
+            return Err("Invalid overlay bounds".into());
+        }
+        set_mouse_region(&window, x, y, width, height)?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (x, y, width, height);
+    Ok(())
+}
+
 #[cfg(not(target_os = "macos"))]
 use log::debug;
 
@@ -150,9 +215,7 @@ fn force_overlay_topmost(overlay_window: &tauri::webview::WebviewWindow) {
 fn get_monitor_with_foreground_window(app_handle: &AppHandle) -> Option<tauri::Monitor> {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Graphics::Gdi::{
-            MonitorFromWindow, MONITOR_DEFAULTTONEAREST,
-        };
+        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         unsafe {
             let hwnd = GetForegroundWindow();
@@ -162,9 +225,7 @@ fn get_monitor_with_foreground_window(app_handle: &AppHandle) -> Option<tauri::M
                     if let Ok(monitors) = app_handle.available_monitors() {
                         // Tauri doesn't expose HMONITOR directly; match by name +
                         // top-left corner via WIN32 GetMonitorInfo.
-                        use windows::Win32::Graphics::Gdi::{
-                            GetMonitorInfoW, MONITORINFO,
-                        };
+                        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
                         let mut info = MONITORINFO {
                             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                             ..Default::default()
@@ -267,9 +328,7 @@ fn calculate_overlay_position(app_handle: &AppHandle) -> Option<(f64, f64)> {
     let y = match settings.overlay_position {
         OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
         OverlayPosition::Bottom | OverlayPosition::None => {
-            monitor_y + monitor_height
-                - STREAMING_OVERLAY_ENVELOPE_HEIGHT
-                - OVERLAY_BOTTOM_OFFSET
+            monitor_y + monitor_height - STREAMING_OVERLAY_ENVELOPE_HEIGHT - OVERLAY_BOTTOM_OFFSET
         }
     };
 
@@ -303,7 +362,10 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     // recording cycle. CSS inside grows the visible pill from compact
     // 172×36 up to STREAMING_OVERLAY_MAX_*. See ADR note in this file's
     // header about why we decouple OS window from visible content.
-    .inner_size(STREAMING_OVERLAY_ENVELOPE_WIDTH, STREAMING_OVERLAY_ENVELOPE_HEIGHT)
+    .inner_size(
+        STREAMING_OVERLAY_ENVELOPE_WIDTH,
+        STREAMING_OVERLAY_ENVELOPE_HEIGHT,
+    )
     .shadow(false)
     .maximizable(false)
     .minimizable(false)
@@ -316,6 +378,13 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     .focused(false)
     .visible(false);
 
+    // Initial focus alone does not prevent subsequent clicks from activating
+    // the overlay and taking the caret/selection away from the destination.
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.focusable(false);
+    }
+
     if let Some(data_dir) = crate::portable::data_dir() {
         builder = builder.data_directory(data_dir.join("webview"));
     }
@@ -323,6 +392,16 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     #[allow(unused_variables)]
     match builder.build() {
         Ok(window) => {
+            #[cfg(target_os = "windows")]
+            if let Err(error) = set_mouse_region(
+                &window,
+                (STREAMING_OVERLAY_ENVELOPE_WIDTH - OVERLAY_WIDTH) / 2.0,
+                STREAMING_OVERLAY_ENVELOPE_HEIGHT - OVERLAY_HEIGHT,
+                OVERLAY_WIDTH,
+                OVERLAY_HEIGHT,
+            ) {
+                log::warn!("{}", error);
+            }
             #[cfg(target_os = "linux")]
             {
                 // Try to initialize GTK layer shell, ignore errors if compositor doesn't support it
@@ -401,6 +480,9 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     }
 
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+        // Windows show() uses SW_SHOW after the first display, which may
+        // activate the overlay. SetWindowPos below both shows it and preserves focus.
+        #[cfg(not(target_os = "windows"))]
         let _ = overlay_window.show();
 
         // On Windows, aggressively re-assert "topmost" in the native Z-order after showing
@@ -471,8 +553,8 @@ const STREAMING_OVERLAY_MAX_HEIGHT: f64 = OVERLAY_HEIGHT * 2.0;
 /// visible pill from compact (172×36) up to the MAX bounds. This decouples
 /// OS-level window from visible content, eliminating the async-`set_size`
 /// race that caused cross-state teleport. The envelope leaves a transparent
-/// margin around the pill; `pointer-events: none` on body lets clicks pass
-/// through that margin to apps underneath.
+/// margin around the pill. On Windows, set_overlay_bounds clips the native
+/// window to the pill so that margin lets clicks reach apps underneath.
 const STREAMING_OVERLAY_ENVELOPE_WIDTH: f64 = 600.0;
 const STREAMING_OVERLAY_ENVELOPE_HEIGHT: f64 = 140.0;
 
@@ -539,10 +621,9 @@ fn capture_anchor_if_unset(app_handle: &AppHandle) {
     let center_x = monitor_x + monitor_width / 2.0;
     let (edge_y, is_bottom) = match settings.overlay_position {
         OverlayPosition::Top => (monitor_y + OVERLAY_TOP_OFFSET, false),
-        OverlayPosition::Bottom | OverlayPosition::None => (
-            monitor_y + monitor_height - OVERLAY_BOTTOM_OFFSET,
-            true,
-        ),
+        OverlayPosition::Bottom | OverlayPosition::None => {
+            (monitor_y + monitor_height - OVERLAY_BOTTOM_OFFSET, true)
+        }
     };
     *slot = Some(OverlayAnchor {
         center_x,
@@ -575,16 +656,17 @@ pub fn emit_streaming_text(app_handle: &AppHandle, text: &str) {
         capture_anchor_if_unset(app_handle);
         if let Ok(slot) = OVERLAY_ANCHOR.lock() {
             if let Some(anchor) = slot.as_ref() {
-                let new_x =
-                    anchor.center_x - STREAMING_OVERLAY_ENVELOPE_WIDTH / 2.0;
+                let new_x = anchor.center_x - STREAMING_OVERLAY_ENVELOPE_WIDTH / 2.0;
                 let new_y = if anchor.is_bottom {
                     anchor.edge_y - STREAMING_OVERLAY_ENVELOPE_HEIGHT
                 } else {
                     anchor.edge_y
                 };
-                let _ = overlay_window.set_position(tauri::Position::Logical(
-                    tauri::LogicalPosition { x: new_x, y: new_y },
-                ));
+                let _ =
+                    overlay_window.set_position(tauri::Position::Logical(tauri::LogicalPosition {
+                        x: new_x,
+                        y: new_y,
+                    }));
             }
         }
     }

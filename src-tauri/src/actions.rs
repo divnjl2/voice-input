@@ -585,6 +585,8 @@ fn streaming_transcription_loop(
 impl ShortcutAction for TranscribeAction {
     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
         let start_time = Instant::now();
+        #[cfg(target_os = "windows")]
+        crate::draft_submit::cancel();
         debug!("TranscribeAction::start called for binding: {}", binding_id);
 
         // Load model in the background

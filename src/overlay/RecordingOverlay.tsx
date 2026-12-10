@@ -1,4 +1,10 @@
-import { listen } from "@tauri-apps/api/event";
+import {
+  listen,
+  type EventCallback,
+  type UnlistenFn,
+} from "@tauri-apps/api/event";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { invoke } from "@tauri-apps/api/core";
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -24,12 +30,44 @@ const RecordingOverlay: React.FC = () => {
   const [copied, setCopied] = useState(false);
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
   const direction = getLanguageDirection(i18n.language);
 
   useEffect(() => {
+    const element = overlayRef.current;
+    if (!element) return;
+    const updateRegion = () => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      void invoke("set_overlay_bounds", { x, y, width, height }).catch(
+        (error) => {
+          console.error("Failed to update overlay mouse region:", error);
+        },
+      );
+    };
+    const observer = new ResizeObserver(updateRegion);
+    observer.observe(element);
+    window.addEventListener("resize", updateRegion);
+    updateRegion();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", updateRegion);
+    };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: UnlistenFn[] = [];
+    const subscribe = async <T,>(event: string, callback: EventCallback<T>) => {
+      const unlisten = await listen<T>(event, (message) => {
+        if (!disposed) callback(message);
+      });
+      if (disposed) unlisten();
+      else unlisteners.push(unlisten);
+    };
     const setupEventListeners = async () => {
-      const unlistenShow = await listen("show-overlay", async (event) => {
-        await syncLanguageFromSettings();
+      await subscribe("show-overlay", (event) => {
+        // Language loading must not delay state updates past a later done/hide event.
+        void syncLanguageFromSettings();
         const overlayState = event.payload as OverlayState;
         if (overlayState === "recording") {
           smoothedLevelsRef.current = Array(16).fill(0);
@@ -41,7 +79,7 @@ const RecordingOverlay: React.FC = () => {
         setIsVisible(true);
       });
 
-      const unlistenHide = await listen("hide-overlay", () => {
+      await subscribe("hide-overlay", () => {
         setIsVisible(false);
         setState("recording");
         smoothedLevelsRef.current = Array(16).fill(0);
@@ -50,7 +88,7 @@ const RecordingOverlay: React.FC = () => {
         setCopied(false);
       });
 
-      const unlistenLevel = await listen<number[]>("mic-level", (event) => {
+      await subscribe<number[]>("mic-level", (event) => {
         const newLevels = event.payload as number[];
         const smoothed = smoothedLevelsRef.current.map((prev, i) => {
           const target = newLevels[i] || 0;
@@ -60,40 +98,27 @@ const RecordingOverlay: React.FC = () => {
         setLevels(smoothed.slice(0, 9));
       });
 
-      const unlistenStreaming = await listen<string>(
-        "streaming-text",
-        (event) => {
-          setStreamingText(event.payload);
-        },
-      );
+      await subscribe<string>("streaming-text", (event) => {
+        setStreamingText(event.payload);
+      });
 
-      const unlistenDone = await listen<string>("overlay-done", async (event) => {
+      await subscribe<string>("overlay-done", (event) => {
         const finalText = event.payload;
         if (finalText) {
           setStreamingText(finalText);
-          // Auto-copy to clipboard so user can paste immediately with Ctrl+V
-          try {
-            await navigator.clipboard.writeText(finalText);
-            setCopied(true);
-          } catch {
-            setCopied(false);
-          }
-        } else {
-          setCopied(false);
         }
+        // Clipboard policy belongs to the backend paste path. Only an explicit
+        // Copy click may overwrite it here.
+        setCopied(false);
         setState("done");
       });
-
-      return () => {
-        unlistenShow();
-        unlistenHide();
-        unlistenLevel();
-        unlistenStreaming();
-        unlistenDone();
-      };
     };
 
-    setupEventListeners();
+    void setupEventListeners();
+    return () => {
+      disposed = true;
+      unlisteners.forEach((unlisten) => unlisten());
+    };
   }, []);
 
   useEffect(() => {
@@ -107,7 +132,8 @@ const RecordingOverlay: React.FC = () => {
   const handleCopy = async () => {
     if (!streamingText) return;
     try {
-      await navigator.clipboard.writeText(streamingText);
+      // The overlay deliberately does not take focus from the dictation field.
+      await writeText(streamingText);
       setCopied(true);
       if (copiedTimerRef.current) {
         clearTimeout(copiedTimerRef.current);
@@ -147,6 +173,7 @@ const RecordingOverlay: React.FC = () => {
 
   return (
     <div
+      ref={overlayRef}
       dir={direction}
       className={`recording-overlay ${isVisible ? "fade-in" : ""} ${hasStreamingText ? "has-text" : ""} ${isDone ? "done" : ""}`}
     >
